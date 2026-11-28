@@ -21,6 +21,11 @@ on:
         description: "I read the AIR SDK license and pricing on airsdk.harman.com and accept it (personal, free-tier use)"
         type: boolean
         default: false
+      runner:
+        description: "macOS runner image (macos-14 was retired on 2 Nov 2026). macos-15 = Xcode 16.x, macos-latest = macOS 26"
+        type: choice
+        options: [macos-15, macos-latest]
+        default: macos-15
       air_version:
         description: "Optional AIR SDK version to prefer when several macOS zips are found (e.g. 51.1.3.8)"
         required: false
@@ -33,7 +38,7 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: macos-14
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 40
     env:
       GH_TOKEN: ${{ github.token }}
