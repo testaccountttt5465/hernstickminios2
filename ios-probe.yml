@@ -1,0 +1,149 @@
+# Stage 2 / step 1: does the Harman AIR toolchain build and RUN an iOS app on a GitHub macOS runner?
+# This probe uses a tiny "hello" app written here. It does NOT download or touch any game files
+# and uses no Steam credentials, so its logs and artifacts contain nothing copyrighted.
+# STATUS: written but NOT yet run. Several commands are unverified guesses (marked UNVERIFIED);
+# a first-run failure is likely and the log will show exactly where.
+name: ios-probe
+on:
+  workflow_dispatch:
+    inputs:
+      air_sdk_url:
+        description: "Direct https link to a macOS 'AIR SDK & Compiler' zip from airsdk.harman.com (copy link in Safari)"
+        required: true
+      accept_air_license:
+        description: "I have read and accept the AIR SDK license on the Harman download page"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Require license acceptance
+        run: |
+          if [ "${{ inputs.accept_air_license }}" != "true" ]; then
+            echo "Tick accept_air_license after reading the AIR SDK license. Not accepting it for you."; exit 1
+          fi
+
+      - name: Environment
+        run: |
+          sw_vers; xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphonesimulator --show-sdk-path
+          java -version 2>&1 || echo "no java on PATH"
+
+      - name: Download and unpack AIR SDK
+        run: |
+          mkdir -p work && cd work
+          curl -fL "${{ inputs.air_sdk_url }}" -o sdk.zip
+          mkdir air && unzip -q sdk.zip -d air
+          xattr -dr com.apple.quarantine air || true
+          ls air; ls air/bin
+          chmod +x air/bin/* || true
+          ./air/bin/adt -version
+
+      - name: Write and compile hello app (mxmlc, UNVERIFIED flags)
+        run: |
+          cd work
+          cat > Hello.as <<'AS'
+          package {
+            import flash.display.Sprite;
+            import flash.text.TextField;
+            import flash.text.TextFormat;
+            import flash.system.Capabilities;
+            public class Hello extends Sprite {
+              public function Hello() {
+                graphics.beginFill(0x224466);
+                graphics.drawRect(0, 0, 3000, 3000);
+                graphics.endFill();
+                var t:TextField = new TextField();
+                t.defaultTextFormat = new TextFormat("_sans", 36, 0xFFFFFF);
+                t.width = 900; t.multiline = true; t.wordWrap = true; t.x = 40; t.y = 120;
+                t.text = "AIR iOS probe\n" + Capabilities.version + "\n" + Capabilities.os + "\n"
+                  + Capabilities.screenResolutionX + "x" + Capabilities.screenResolutionY;
+                addChild(t);
+              }
+            }
+          }
+          AS
+          ./air/bin/mxmlc +configname=air -output Hello.swf Hello.as
+          ls -la Hello.swf
+
+      - name: Write descriptor
+        run: |
+          cd work
+          NS=$(grep -ho 'ns.adobe.com/air/application/[0-9.]*' air/templates/air/application-template.xml | head -1)
+          echo "descriptor namespace: $NS"
+          cat > app.xml <<XML
+          <application xmlns="http://$NS">
+            <id>probe.hello</id>
+            <filename>Hello</filename>
+            <name>Hello</name>
+            <versionNumber>1.0.0</versionNumber>
+            <initialWindow>
+              <content>Hello.swf</content>
+              <fullScreen>true</fullScreen>
+              <renderMode>direct</renderMode>
+              <autoOrients>true</autoOrients>
+            </initialWindow>
+            <iPhone>
+              <InfoAdditions><![CDATA[<key>UIDeviceFamily</key><array><string>1</string><string>2</string></array>]]></InfoAdditions>
+              <requestedDisplayResolution>high</requestedDisplayResolution>
+            </iPhone>
+          </application>
+          XML
+          cat app.xml
+
+      - name: Make throwaway certificate
+        run: |
+          cd work
+          ./air/bin/adt -certificate -cn probe -ou probe -o probe -c US 2048-RSA probe.p12 probepass
+          ls -la probe.p12
+
+      - name: Package for iOS SIMULATOR (UNVERIFIED target and flags)
+        id: sim
+        continue-on-error: true
+        run: |
+          cd work
+          ./air/bin/adt -package -target ipa-test-interpreter-simulator \
+            -storetype pkcs12 -keystore probe.p12 -storepass probepass \
+            -platformsdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            Hello-sim.ipa app.xml Hello.swf 2>&1 | tee ../sim-package.log
+          test -s Hello-sim.ipa
+
+      - name: Run in iPad simulator and screenshot
+        if: steps.sim.outcome == 'success'
+        continue-on-error: true
+        run: |
+          cd work
+          UDID=$(xcrun simctl list devices available | grep -m1 'iPad' | grep -Eo '[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}')
+          echo "simulator: $UDID"
+          xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b
+          rm -rf x && mkdir x && unzip -q Hello-sim.ipa -d x
+          xcrun simctl install "$UDID" x/Payload/*.app
+          xcrun simctl launch "$UDID" probe.hello
+          sleep 12
+          xcrun simctl io "$UDID" screenshot ../sim-screenshot.png 2>&1 | tee ../sim-run.log
+
+      - name: Package for REAL DEVICE with dummy profile (expected to fail; we want the exact error)
+        continue-on-error: true
+        run: |
+          cd work
+          echo "not a real profile" > dummy.mobileprovision
+          ./air/bin/adt -package -target ipa-test \
+            -storetype pkcs12 -keystore probe.p12 -storepass probepass \
+            -provisioning-profile dummy.mobileprovision \
+            Hello-dev.ipa app.xml Hello.swf 2>&1 | tee ../device-package.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-results
+          if-no-files-found: ignore
+          path: |
+            sim-package.log
+            sim-run.log
+            sim-screenshot.png
+            device-package.log
