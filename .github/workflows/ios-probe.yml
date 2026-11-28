@@ -1,50 +1,155 @@
-# Stage 2 / step 1: does the Harman AIR toolchain build and RUN an iOS app on a GitHub macOS runner?
-# This probe uses a tiny "hello" app written here. It does NOT download or touch any game files
-# and uses no Steam credentials, so its logs and artifacts contain nothing copyrighted.
-# STATUS: written but NOT yet run. Several commands are unverified guesses (marked UNVERIFIED);
-# a first-run failure is likely and the log will show exactly where.
+# ios-probe: can the Harman AIR toolchain build and RUN an iOS app on a GitHub macOS runner?
+# Uses a tiny "hello" app written here. No game files, no Steam login, nothing copyrighted.
+#
+# STATUS: written but NOT yet run on GitHub. Only the shell and Python syntax and the
+# SDK-link selection logic were tested offline. Steps marked UNVERIFIED are guesses.
+#
+# How the SDK is obtained (no downloads on your iPad):
+#   1. If you give air_sdk_url, that official Harman link is used.
+#   2. Otherwise the job reads Harman's own pages/API and looks for a macOS SDK .zip link,
+#      logging everything it sees. It never picks a Windows or Linux SDK.
+#   3. Separately, it installs the official AIR SDK Manager .pkg from GitHub and records whether
+#      the manager exposes any command-line or unattended mode. A CLI is NOT assumed; this
+#      step only collects evidence and does not install the SDK.
+# LICENSE: the AIR SDK is under Harman's license (free tier for low-revenue individuals, with a
+# splash screen; paid tiers above that). This workflow never accepts it for you.
 name: ios-probe
 on:
   workflow_dispatch:
     inputs:
-      air_sdk_url:
-        description: "Direct https link to a macOS 'AIR SDK & Compiler' zip from airsdk.harman.com (copy link in Safari)"
-        required: true
       accept_air_license:
-        description: "I have read and accept the AIR SDK license on the Harman download page"
+        description: "I read the AIR SDK license and pricing on airsdk.harman.com and accept it (personal, free-tier use)"
         type: boolean
         default: false
+      air_version:
+        description: "Optional AIR SDK version to prefer when several macOS zips are found (e.g. 51.1.3.8)"
+        required: false
+        default: ""
+      air_sdk_url:
+        description: "Optional direct https link to an official macOS AIR SDK zip. Leave empty to auto-discover."
+        required: false
+        default: ""
 permissions:
   contents: read
 jobs:
   probe:
     runs-on: macos-14
-    timeout-minutes: 30
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Require license acceptance
         run: |
           if [ "${{ inputs.accept_air_license }}" != "true" ]; then
-            echo "Tick accept_air_license after reading the AIR SDK license. Not accepting it for you."; exit 1
+            echo "Tick accept_air_license only after reading the AIR SDK license and pricing. Not accepting it for you."
+            exit 1
           fi
 
       - name: Environment
         run: |
-          sw_vers; xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphonesimulator --show-sdk-path
-          java -version 2>&1 || echo "no java on PATH"
+          mkdir -p logs work
+          { sw_vers; uname -m; xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-path
+            xcrun --sdk iphonesimulator --show-sdk-path; } 2>&1 | tee logs/env.log
+          # AIR's native tools may be x86_64-only; Rosetta lets them run on this arm64 runner (UNVERIFIED need)
+          sudo softwareupdate --install-rosetta --agree-to-license 2>&1 | tail -3 || true
 
-      - name: Download and unpack AIR SDK
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Investigate AIR SDK Manager (evidence only; no CLI is assumed)
+        continue-on-error: true
         run: |
-          mkdir -p work && cd work
-          curl -fL "${{ inputs.air_sdk_url }}" -o sdk.zip
-          mkdir air && unzip -q sdk.zip -d air
-          xattr -dr com.apple.quarantine air || true
-          ls air; ls air/bin
-          chmod +x air/bin/* || true
-          ./air/bin/adt -version
+          {
+            echo "== latest manager release assets"
+            gh release view --repo airsdk/airsdkmanager-releases --json tagName,assets \
+              -q '.tagName, (.assets[] | .name + "  " + (.size|tostring))'
+            mkdir -p mgr
+            gh release download --repo airsdk/airsdkmanager-releases --pattern '*.pkg' --dir mgr
+            ls -la mgr
+            echo "== pkg contents"
+            pkgutil --payload-files mgr/*.pkg | head -60 || true
+            echo "== install"
+            sudo installer -pkg mgr/*.pkg -target /
+            ls /Applications | grep -i air || true
+            APP=$(ls -d /Applications/*AIR*Manager*.app 2>/dev/null | head -1)
+            echo "app: $APP"
+            if [ -n "$APP" ]; then
+              find "$APP" -maxdepth 3 | head -60
+              BIN=$(find "$APP/Contents/MacOS" -type f | head -1)
+              echo "binary: $BIN"
+              for flag in --help -h help; do
+                echo "== try: $BIN $flag (20s limit)"
+                "$BIN" $flag & p=$!
+                ( sleep 20; kill $p 2>/dev/null ) & w=$!
+                wait $p 2>/dev/null; kill $w 2>/dev/null || true
+              done
+            fi
+          } 2>&1 | tee logs/manager-investigation.log
 
-      - name: Write and compile hello app (mxmlc, UNVERIFIED flags)
+      - name: Acquire macOS AIR SDK (official Harman source)
+        run: |
+          cd work
+          URL="${{ inputs.air_sdk_url }}"
+          if [ -z "$URL" ]; then
+            cat > discover.py <<'PY'
+          import os, re, sys, urllib.parse, urllib.request
+          PAGES = os.environ.get("DISCOVERY_PAGES",
+              "https://airsdk.harman.com/download https://airsdk.harman.com/release_notes https://airsdk.harman.com/api/versions").split()
+          UA = {"User-Agent": "Mozilla/5.0 (ios-probe discovery)"}
+          cands = []
+          for page in PAGES:
+              print("--- fetching", page)
+              try:
+                  body = urllib.request.urlopen(urllib.request.Request(page, headers=UA), timeout=60).read().decode("utf-8", "replace")
+              except Exception as e:
+                  print("   FAILED:", e)
+                  continue
+              print("   bytes:", len(body))
+              print("   head:", body[:600].replace("\n", " "))
+              found = set(re.findall(r"""["']([^"'<>\s]+\.zip[^"'<>\s]*)["']""", body))
+              found |= set(re.findall(r"""https?://[^\s"'<>]+\.zip[^\s"'<>]*""", body))
+              for f in sorted(found):
+                  u = urllib.parse.urljoin(page, f)
+                  print("   candidate:", u)
+                  cands.append(u)
+          bad = re.compile(r"(?<![a-z])win|linux", re.I)
+          good = re.compile(r"mac|osx|darwin", re.I)
+          mac = [u for u in cands if good.search(u) and not bad.search(u)]
+          print("macOS candidates:", mac)
+          if not mac:
+              sys.exit("NO macOS SDK zip link found on Harman pages. Re-run with air_sdk_url set to an official macOS zip link.")
+          want = os.environ.get("AIR_VERSION", "")
+          pick = next((u for u in mac if want and want in u), mac[0])
+          open("sdk_url.txt", "w").write(pick)
+          print("PICKED:", pick)
+          PY
+            AIR_VERSION="${{ inputs.air_version }}" python3 discover.py 2>&1 | tee ../logs/discovery.log
+            URL=$(cat sdk_url.txt)
+          fi
+          case "$URL" in
+            *[Ww]in*|*[Ll]inux*) echo "Refusing: URL looks like a Windows/Linux SDK: $URL"; exit 1;;
+          esac
+          echo "Downloading: $URL"
+          curl -fL -A "Mozilla/5.0" "$URL" -o sdk.zip
+          ls -la sdk.zip
+          mkdir air && unzip -q sdk.zip -d air
+          if [ ! -d air/bin ]; then
+            D=$(find air -maxdepth 2 -type d -name bin | head -1)
+            mv "$(dirname "$D")" air2 && rm -rf air && mv air2 air
+          fi
+          xattr -dr com.apple.quarantine air || true
+          chmod +x air/bin/* || true
+          echo "runtimes:"; ls air/runtimes/air 2>/dev/null || true
+          if ls air/runtimes/air 2>/dev/null | grep -qi '^win' && ! ls air/runtimes/air | grep -qi mac; then
+            echo "This looks like a Windows SDK, not macOS. Stopping."; exit 1
+          fi
+          ls air/bin
+          ./air/bin/adt -version 2>&1 | tee ../logs/adt-version.log
+
+      - name: Write and compile hello app (mxmlc; UNVERIFIED flags)
         run: |
           cd work
           cat > Hello.as <<'AS'
@@ -68,7 +173,7 @@ jobs:
             }
           }
           AS
-          ./air/bin/mxmlc +configname=air -output Hello.swf Hello.as
+          ./air/bin/mxmlc +configname=air -output Hello.swf Hello.as 2>&1 | tee ../logs/compile.log
           ls -la Hello.swf
 
       - name: Write descriptor
@@ -110,7 +215,7 @@ jobs:
           ./air/bin/adt -package -target ipa-test-interpreter-simulator \
             -storetype pkcs12 -keystore probe.p12 -storepass probepass \
             -platformsdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-            Hello-sim.ipa app.xml Hello.swf 2>&1 | tee ../sim-package.log
+            Hello-sim.ipa app.xml Hello.swf 2>&1 | tee ../logs/sim-package.log
           test -s Hello-sim.ipa
 
       - name: Run in iPad simulator and screenshot
@@ -125,7 +230,7 @@ jobs:
           xcrun simctl install "$UDID" x/Payload/*.app
           xcrun simctl launch "$UDID" probe.hello
           sleep 12
-          xcrun simctl io "$UDID" screenshot ../sim-screenshot.png 2>&1 | tee ../sim-run.log
+          xcrun simctl io "$UDID" screenshot ../logs/sim-screenshot.png 2>&1 | tee ../logs/sim-run.log
 
       - name: Package for REAL DEVICE with dummy profile (expected to fail; we want the exact error)
         continue-on-error: true
@@ -135,15 +240,11 @@ jobs:
           ./air/bin/adt -package -target ipa-test \
             -storetype pkcs12 -keystore probe.p12 -storepass probepass \
             -provisioning-profile dummy.mobileprovision \
-            Hello-dev.ipa app.xml Hello.swf 2>&1 | tee ../device-package.log
+            Hello-dev.ipa app.xml Hello.swf 2>&1 | tee ../logs/device-package.log
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: probe-results
           if-no-files-found: ignore
-          path: |
-            sim-package.log
-            sim-run.log
-            sim-screenshot.png
-            device-package.log
+          path: logs/
