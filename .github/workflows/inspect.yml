@@ -1,0 +1,50 @@
+# Step 1 of the proof of concept: fetch YOUR licensed copy of App 1089980 inside a
+# private GitHub runner, inspect it, and upload only a small text/JSON report.
+# The game files are never uploaded as artifacts and are deleted with the runner.
+# STATUS: written but NOT yet run. The DepotDownloader asset pattern and QR output
+# rendering in the Actions log are unverified.
+name: inspect-game
+on:
+  workflow_dispatch:
+    inputs:
+      steam_username:
+        description: Steam account name (not email)
+        required: true
+      login_mode:
+        description: "qr = scan QR in the log with Steam mobile app on a second device; password = uses STEAM_PASSWORD secret + mobile approval"
+        type: choice
+        options: [qr, password]
+        default: qr
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get DepotDownloader
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download --repo SteamRE/DepotDownloader --pattern '*linux-x64*' --dir dd
+          cd dd && unzip -o *.zip && chmod +x DepotDownloader && ls -la
+      - name: Download Windows depots for app 1089980 (your account must own it)
+        env:
+          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+        run: |
+          set -e
+          if [ "${{ inputs.login_mode }}" = "qr" ]; then
+            ./dd/DepotDownloader -app 1089980 -os windows -dir game -username "${{ inputs.steam_username }}" -qr
+          else
+            ./dd/DepotDownloader -app 1089980 -os windows -dir game -username "${{ inputs.steam_username }}" -password "$STEAM_PASSWORD"
+          fi
+          du -sh game; find game -maxdepth 2 | head -100
+      - name: Inspect
+        run: |
+          python3 tools/inspect_game.py game --json report.json | tee report.txt
+          find game -type f \( -name '*.swf' -o -name '*.ane' -o -name '*.xml' -o -name '*.exe' \) -printf '%s\t%p\n' | sort -nr > filelist.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inspection-report
+          path: |
+            report.txt
+            report.json
+            filelist.txt
